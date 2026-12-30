@@ -1,0 +1,549 @@
+use role data_engineer;
+use warehouse de_wh;
+USE DATABASE BANKING_RT;
+CREATE OR REPLACE SCHEMA RAW;
+
+/*
+Schema	Purpose
+RAW	Landing tables (Snowpipe Streaming)
+*/
+
+--Create the Raw Table
+CREATE or REPLACE TABLE RAW_CC_TRANSACTIONS
+(
+    TRANSACTION_ID      NUMBER,
+    CARD_NUMBER         STRING,
+    CUSTOMER_ID         NUMBER,
+    MERCHANT_ID         NUMBER,
+    MERCHANT_NAME       STRING,
+    TERMINAL_ID         STRING,
+    CHANNEL             STRING,
+    TRANSACTION_AMOUNT  NUMBER(12,2),
+    CURRENCY            STRING,
+    CITY                STRING,
+    COUNTRY             STRING,
+    TRANSACTION_TS      TIMESTAMP_NTZ,
+    STATUS              STRING
+);
+-------------------------
+USE ROLE DATA_ENGINEER;
+SELECT * FROM BANKING_RT.RAW.RAW_CC_TRANSACTIONS;
+
+SELECT COUNT(*) FROM BANKING_RT.CURATED.CC_TRANSACTIONS;
+SHOW TABLES HISTORY LIKE 'RAW_CC_TRANSACTIONS' IN SCHEMA BANKING_RT.RAW;
+
+
+
+use schema banking_rt.raw;
+
+CREATE OR REPLACE STREAM STR_CC_TRANSACTIONS
+ON TABLE BANKING_RT.RAW.RAW_CC_TRANSACTIONS;
+----------------------
+CREATE OR REPLACE SCHEMA CURATED; --De-Duplicated Data
+CREATE OR REPLACE SCHEMA DT;  --Dynamic Table with business metrics for analysis
+CREATE OR REPLACE SCHEMA MART; --BI /Analyst and analyze data
+CREATE OR REPLACE SCHEMA UTILS; -- UDF for data analysis
+
+-------------------
+USE SCHEMA CURATED;
+CREATE OR REPLACE TABLE CC_TRANSACTIONS like BANKING_RT.RAW.RAW_CC_TRANSACTIONS;
+
+CREATE TASK MERGE_TASK
+warehouse = DE_WH
+SCHEDULE = '1 MINUTE'
+    WHEN SYSTEM$STREAM_HAS_DATA('BANKING_RT.RAW.STR_CC_TRANSACTIONS')
+as
+MERGE INTO CURATED.CC_TRANSACTIONS T
+USING RAW.STR_CC_TRANSACTIONS S
+ON T.TRANSACTION_ID = S.TRANSACTION_ID
+
+WHEN MATCHED THEN
+UPDATE SET
+    CARD_NUMBER        = S.CARD_NUMBER,
+    CUSTOMER_ID        = S.CUSTOMER_ID,
+    MERCHANT_ID        = S.MERCHANT_ID,
+    MERCHANT_NAME      = S.MERCHANT_NAME,
+    TERMINAL_ID        = S.TERMINAL_ID,
+    CHANNEL            = S.CHANNEL,
+    TRANSACTION_AMOUNT = S.TRANSACTION_AMOUNT,
+    CURRENCY           = S.CURRENCY,
+    CITY               = S.CITY,
+    COUNTRY            = S.COUNTRY,
+    TRANSACTION_TS     = S.TRANSACTION_TS,
+    STATUS             = S.STATUS
+
+WHEN NOT MATCHED THEN
+INSERT (
+    TRANSACTION_ID,
+    CARD_NUMBER,
+    CUSTOMER_ID,
+    MERCHANT_ID,
+    MERCHANT_NAME,
+    TERMINAL_ID,
+    CHANNEL,
+    TRANSACTION_AMOUNT,
+    CURRENCY,
+    CITY,
+    COUNTRY,
+    TRANSACTION_TS,
+    STATUS
+)
+VALUES (
+    S.TRANSACTION_ID,
+    S.CARD_NUMBER,
+    S.CUSTOMER_ID,
+    S.MERCHANT_ID,
+    S.MERCHANT_NAME,
+    S.TERMINAL_ID,
+    S.CHANNEL,
+    S.TRANSACTION_AMOUNT,
+    S.CURRENCY,
+    S.CITY,
+    S.COUNTRY,
+    S.TRANSACTION_TS,
+    S.STATUS
+);
+
+-----------------------------
+USE SCHEMA DT;
+
+CREATE OR REPLACE DYNAMIC TABLE DT_CUSTOMER_SPENDING
+TARGET_LAG = '1 minute'
+WAREHOUSE = DE_WH
+AS
+SELECT
+    CUSTOMER_ID,
+    COUNT(*)                         AS TRANSACTION_COUNT,
+    SUM(TRANSACTION_AMOUNT)          AS TOTAL_SPEND,
+    AVG(TRANSACTION_AMOUNT)          AS AVG_AMOUNT,
+    MAX(TRANSACTION_TS)              AS LAST_TRANSACTION_TS
+FROM CURATED.CC_TRANSACTIONS
+GROUP BY CUSTOMER_ID;
+
+CREATE OR REPLACE DYNAMIC TABLE DT_MERCHANT_SUMMARY
+TARGET_LAG = '1 minute'
+WAREHOUSE = DE_WH
+AS
+SELECT
+    MERCHANT_NAME,
+    COUNT(*)                    AS TRANSACTION_COUNT,
+    SUM(TRANSACTION_AMOUNT)     AS TOTAL_REVENUE,
+    AVG(TRANSACTION_AMOUNT)     AS AVG_TRANSACTION,
+    MAX(TRANSACTION_TS)         AS LAST_TRANSACTION
+FROM CURATED.CC_TRANSACTIONS
+GROUP BY MERCHANT_NAME;
+
+
+CREATE OR REPLACE DYNAMIC TABLE DT_CITY_SUMMARY
+TARGET_LAG = '1 minute'
+WAREHOUSE = DE_WH
+AS
+SELECT
+    CITY,
+    COUNT(*)                    AS TRANSACTION_COUNT,
+    SUM(TRANSACTION_AMOUNT)     AS TOTAL_AMOUNT,
+    AVG(TRANSACTION_AMOUNT)     AS AVG_TRANSACTION,
+    MAX(TRANSACTION_TS)         AS LAST_TRANSACTION
+FROM CURATED.CC_TRANSACTIONS
+GROUP BY CITY;
+
+-----------------
+USE SCHEMA MART;
+
+CREATE OR REPLACE VIEW VW_CUSTOMER_SPENDING
+AS
+SELECT *
+FROM DT.DT_CUSTOMER_SPENDING;
+
+CREATE OR REPLACE VIEW VW_MERCHANT_PERFORMANCE
+AS
+SELECT *
+FROM DT.DT_MERCHANT_SUMMARY;
+
+CREATE OR REPLACE VIEW VW_CITY_ANALYTICS
+AS
+SELECT *
+FROM DT.DT_CITY_SUMMARY;
+
+---------------
+show dynamic tables in schema DT;
+show tasks in schema CURATED;
+alter task BANKING_RT.CURATED.MERGE_TASK resume;
+-----------------------------------------------------
+
+select * from BANKING_RT.RAW.RAW_CC_TRANSACTIONS;
+select * from BANKING_RT.CURATED.CC_TRANSACTIONS;
+
+SELECT * FROM BANKING_RT.DT.DT_CITY_SUMMARY;
+SELECT * FROM BANKING_RT.DT.DT_CUSTOMER_SPENDING;
+SELECT * FROM BANKING_RT.DT.DT_MERCHANT_SUMMARY;
+--------------------------------------------------
+----------------ENHANCING BANKING PROJECT with Audit and Data Quality Checks-
+CREATE SCHEMA AUDIT;
+CREATE SCHEMA ORCHESTRATION;
+
+--Create Audit Table
+CREATE OR REPLACE TABLE BANKING_RT.AUDIT.PIPELINE_AUDIT
+(
+    RUN_TIME          TIMESTAMP,
+    PIPELINE_NAME     STRING,
+    TASK_NAME         STRING,
+    STATUS            STRING,
+    MESSAGE           STRING
+);
+
+--Create Data Quality Results Table
+CREATE OR REPLACE TABLE BANKING_RT.AUDIT.DATA_QUALITY_RESULTS
+(
+    CHECK_TIME        TIMESTAMP,
+    CHECK_NAME        STRING,
+    RESULT            STRING,
+    FAILED_RECORDS    NUMBER
+);
+
+select * from BANKING_RT.AUDIT.PIPELINE_AUDIT;
+select * from BANKING_RT.AUDIT.DATA_QUALITY_RESULTS;
+
+----------------
+
+--------------------------
+USE SCHEMA ORCHESTRATION;
+
+--Create the old Merge Task and new 2 audit tasks here
+CREATE OR REPLACE TASK BANKING_RT.ORCHESTRATION.TASK_MERGE_TRANSACTIONS
+WAREHOUSE = DE_WH
+SCHEDULE = '1 MINUTE'
+WHEN SYSTEM$STREAM_HAS_DATA('BANKING_RT.RAW.STR_CC_TRANSACTIONS')
+AS
+
+MERGE INTO BANKING_RT.CURATED.CC_TRANSACTIONS T
+USING BANKING_RT.RAW.STR_CC_TRANSACTIONS S
+ON T.TRANSACTION_ID = S.TRANSACTION_ID
+
+WHEN MATCHED THEN
+UPDATE SET
+    CARD_NUMBER        = S.CARD_NUMBER,
+    CUSTOMER_ID        = S.CUSTOMER_ID,
+    MERCHANT_ID        = S.MERCHANT_ID,
+    MERCHANT_NAME      = S.MERCHANT_NAME,
+    TERMINAL_ID        = S.TERMINAL_ID,
+    CHANNEL            = S.CHANNEL,
+    TRANSACTION_AMOUNT = S.TRANSACTION_AMOUNT,
+    CURRENCY           = S.CURRENCY,
+    CITY               = S.CITY,
+    COUNTRY            = S.COUNTRY,
+    TRANSACTION_TS     = S.TRANSACTION_TS,
+    STATUS             = S.STATUS
+
+WHEN NOT MATCHED THEN
+INSERT
+(
+TRANSACTION_ID,
+CARD_NUMBER,
+CUSTOMER_ID,
+MERCHANT_ID,
+MERCHANT_NAME,
+TERMINAL_ID,
+CHANNEL,
+TRANSACTION_AMOUNT,
+CURRENCY,
+CITY,
+COUNTRY,
+TRANSACTION_TS,
+STATUS
+)
+
+VALUES
+(
+S.TRANSACTION_ID,
+S.CARD_NUMBER,
+S.CUSTOMER_ID,
+S.MERCHANT_ID,
+S.MERCHANT_NAME,
+S.TERMINAL_ID,
+S.CHANNEL,
+S.TRANSACTION_AMOUNT,
+S.CURRENCY,
+S.CITY,
+S.COUNTRY,
+S.TRANSACTION_TS,
+S.STATUS
+);
+
+--Create the Data Quality Task
+CREATE OR REPLACE TASK BANKING_RT.ORCHESTRATION.TASK_DATA_QUALITY_CHECK
+WAREHOUSE = de_wh
+AFTER BANKING_RT.ORCHESTRATION.TASK_MERGE_TRANSACTIONS
+AS
+
+INSERT INTO BANKING_RT.AUDIT.DATA_QUALITY_RESULTS
+
+SELECT
+CURRENT_TIMESTAMP,
+'Duplicate Transaction IDs',
+
+CASE
+WHEN COUNT(*) = 0 THEN 'PASS'
+ELSE 'FAIL'
+END,
+
+COUNT(*)
+
+FROM
+(
+SELECT TRANSACTION_ID
+FROM BANKING_RT.CURATED.CC_TRANSACTIONS
+GROUP BY TRANSACTION_ID
+HAVING COUNT(*) > 1
+);
+
+--Create the Data Quality Task
+CREATE OR REPLACE TASK BANKING_RT.ORCHESTRATION.TASK_DATA_QUALITY_CHECK
+WAREHOUSE = de_wh
+AFTER BANKING_RT.ORCHESTRATION.TASK_MERGE_TRANSACTIONS
+AS
+
+INSERT INTO BANKING_RT.AUDIT.DATA_QUALITY_RESULTS
+
+SELECT
+CURRENT_TIMESTAMP,
+'Duplicate Transaction IDs',
+
+CASE
+WHEN COUNT(*) = 0 THEN 'PASS'
+ELSE 'FAIL'
+END,
+
+COUNT(*)
+
+FROM
+(
+SELECT TRANSACTION_ID
+FROM BANKING_RT.CURATED.CC_TRANSACTIONS
+GROUP BY TRANSACTION_ID
+HAVING COUNT(*) > 1
+);
+
+----------------
+ALTER TASK BANKING_RT.ORCHESTRATION.TASK_DATA_QUALITY_CHECK suspend;
+ALTER TASK BANKING_RT.ORCHESTRATION.TASK_PIPELINE_AUDIT suspend;
+ALTER TASK BANKING_RT.ORCHESTRATION.TASK_MERGE_TRANSACTIONS suspend;
+
+alter dynamic table BANKING_RT.DT.DT_CITY_SUMMARY suspend;
+alter dynamic table BANKING_RT.DT.DT_CUSTOMER_SPENDING suspend;
+alter dynamic table BANKING_RT.DT.DT_MERCHANT_SUMMARY suspend;
+
+
+
+
+
+
+
+
+
+
+
+
+-------------21-12-26----------
+CREATE OR REPLACE FUNCTION GET_DISCOUNT(amount FLOAT)
+RETURNS FLOAT
+LANGUAGE PYTHON
+RUNTIME_VERSION='3.11'
+PACKAGES=('pandas')
+HANDLER='calculate_discount'
+AS
+$$
+import pandas as pd
+
+def calculate_discount(amounts: pd.Series) -> pd.Series:
+
+    return amounts * 0.95
+$$;
+
+-----------
+SELECT
+
+TRANSACTION_ID,
+
+TRANSACTION_AMOUNT,
+
+GET_DISCOUNT(TRANSACTION_AMOUNT) AS DISCOUNTED_AMOUNT
+
+FROM BANKING_RT.CURATED.CC_TRANSACTIONS;
+
+--------------------------------------------------------
+CREATE OR REPLACE PROCEDURE GET_TRANSACTION_COUNT()
+RETURNS STRING
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+AS
+$$
+from snowflake.snowpark import Session
+
+def run(session: Session):
+
+    count = session.sql("""
+
+        SELECT COUNT(*)
+
+        FROM BANKING_RT.CURATED.CC_TRANSACTIONS
+
+    """).collect()[0][0]
+
+    return f"Total Transactions = {count}"
+$$;
+------------
+CALL GET_TRANSACTION_COUNT();
+-------------------------------------------
+USE SCHEMA PROJECT_DB.SCHEMA1;
+
+CREATE OR REPLACE TABLE Employee(emp_id INT, emp_name varchar,emp_address varchar);
+
+create sequence if not exists emp_id;
+
+CREATE OR REPLACE PROCEDURE employee_insert(name varchar, address varchar)
+RETURNS VARCHAR
+LANGUAGE JAVASCRIPT
+AS
+$$
+var command = "INSERT INTO Employee (emp_id, emp_name, emp_address) VALUES (emp_id.nextval, '"+NAME+"','"+ADDRESS+"')";
+var cmd_dict = {sqlText: command};
+var stmt = snowflake.createStatement(cmd_dict);
+var rs = stmt.execute();
+return 'success';
+$$;
+
+--In the first section, we define the SPs name, parameters, return value, and language. Then between the $$, we write the actual code. Now that everything is setup, we can use the SP with the CALL command--
+
+CALL employee_insert('Lucas','Los Angeles');
+CALL employee_insert('Lucas','Los Angeles');
+
+
+--------------------------------------------------------------------------------------------------------------
+--Objective
+
+--Create a Table Function that returns all transactions for a given city in the form of a table
+--------------
+
+--Business Scenario
+
+--The Operations team wants to retrieve all transactions for a specific city.
+
+--Instead of writing-------
+
+SELECT *
+FROM BANKING_RT.CURATED.CC_TRANSACTIONS
+WHERE CITY='Hyderabad';
+
+-- ----------------they want to call a reusable function.
+CREATE OR REPLACE FUNCTION GET_TRANSACTIONS_BY_CITY(city_name STRING)
+
+RETURNS TABLE
+(
+    TRANSACTION_ID NUMBER,
+    CUSTOMER_ID NUMBER,
+    TRANSACTION_AMOUNT NUMBER(10,2),
+    CITY STRING,
+    STATUS STRING
+)
+
+AS
+$$
+SELECT
+    TRANSACTION_ID,
+    CUSTOMER_ID,
+    TRANSACTION_AMOUNT,
+    CITY,
+    STATUS
+FROM BANKING_RT.CURATED.CC_TRANSACTIONS
+WHERE CITY = city_name
+$$;
+
+-- ----------------
+SELECT *
+FROM TABLE(
+    BANKING_RT.FUNCTIONS.GET_TRANSACTIONS_BY_CITY('Hyderabad')
+);
+-----------
+SELECT *
+FROM TABLE(
+    BANKING_RT.FUNCTIONS.GET_TRANSACTIONS_BY_CITY('Mumbai')
+);
+-- ---------Diff between Scalar and Tabular 
+
+-- Scalar Function:
+-- SELECT
+-- ADD_GST(1000);
+
+-- Table Function:
+-- SELECT *
+-- FROM TABLE(
+-- GET_TRANSACTIONS_BY_CITY('Hyderabad')
+-- );
+
+-- ------------
+-- | Object           | Returns        | Invoked Using                       |
+-- | ---------------- | -------------- | ----------------------------------- |
+-- | Scalar UDF       | One value      | `SELECT FUNCTION_NAME(...)`         |
+-- | Python UDF       | One value      | `SELECT FUNCTION_NAME(...)`         |
+-- | Table Function   | Multiple rows  | `SELECT * FROM (FUNCTION_NAME(...))'|
+-- | Stored Procedure | Executes logic | `CALL PROCEDURE_NAME(...)`          |
+
+
+-----------------------------
+
+-- Objective
+
+-- Build a simple Streamlit application inside Snowflake that lets users search banking transactions by Customer ID.
+-- ----------------
+-- Business Scenario
+
+-- The Banking Operations team wants a simple application where they can enter a Customer ID and instantly view that customer's transactions.
+-- ---------------
+-- Create a Streamlit App
+
+-- In Snowsight:
+
+-- Go to Projects (or Streamlit, depending on your UI).
+-- Click + Streamlit App.
+
+-- Name it:
+-- Banking Dashboard
+
+
+ SELECT * from BANKING_RT.CURATED.CC_TRANSACTIONS limit 5;
+
+
+ ---------------CLAUDE
+
+ SHOW SCHEMAS HISTORY IN DATABASE BANKING_RT;
+ 
+USE ROLE DATA_ENGINEER;
+USE DATABASE BANKING_RT;
+
+ALTER SCHEMA BANKING_RT.RAW RENAME TO RAW_V4;
+UNDROP SCHEMA BANKING_RT.RAW;
+
+ALTER SCHEMA BANKING_RT.RAW RENAME TO RAW_V3;
+UNDROP SCHEMA BANKING_RT.RAW;
+
+ALTER SCHEMA BANKING_RT.RAW RENAME TO RAW_V2;
+UNDROP SCHEMA BANKING_RT.RAW;   -- this is the Dec 11 original
+SHOW TABLES IN SCHEMA BANKING_RT.RAW;
+SELECT COUNT(*) FROM BANKING_RT.RAW.RAW_CC_TRANSACTIONS;
+USE ROLE DATA_ENGINEER;
+SHOW TABLES HISTORY IN SCHEMA BANKING_RT.RAW;
+
+
+USE ROLE DATA_ENGINEER;
+SHOW SCHEMAS HISTORY LIKE 'RAW%' IN DATABASE BANKING_RT;
+
+USE ROLE DATA_ENGINEER;
+
+ALTER SCHEMA BANKING_RT.RAW RENAME TO RAW_V5;
+
+UNDROP SCHEMA BANKING_RT.RAW;
+
+SELECT COUNT(*) FROM BANKING_RT.RAW.RAW_CC_TRANSACTIONS;
